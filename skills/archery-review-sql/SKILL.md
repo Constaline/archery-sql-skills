@@ -1,6 +1,6 @@
 ---
 name: archery-review-sql
-description: Inspect, approve, or reject pending SQL approval workflows through a configured Archery v1.13.0 service. Use when the user asks to list SQL review tasks, review a workflow/order, approve/pass a pending SQL workflow, or reject/deny one through Archery. Require a fresh detail preview and explicit confirmation of its fingerprint; never submit or execute SQL.
+description: Inspect, approve, or reject pending SQL approval workflows through a configured Archery v1.14.0 service. Use when the user asks to list SQL review tasks, review a workflow/order, approve/pass a pending SQL workflow, or reject/deny one through Archery. Require a fresh detail preview and explicit confirmation of its fingerprint; never submit or execute SQL.
 ---
 
 # Archery SQL Review
@@ -20,6 +20,10 @@ Require dedicated reviewer credentials:
 
 Read them from the process environment; on macOS the client also accepts login-session environment values. Never print, persist, place in command arguments, or include credentials in an answer. Do not fall back to submitter or query credentials.
 
+Archery answers `POST /authenticate/` with a 300-second challenge session key in `data` instead of a login session when the account has 2FA enabled or the site sets `enforce_2fa`. The client supports password-only login and fails closed before `/login/2fa/`; report the error and stop rather than attempting 2FA.
+
+The reviewer must be a member of the Django permission group configured as the current approval node. Archery v1.14.0 enforces this in `Auditor.can_operate` (`用户不在当前节点的审核组内`), so having `sql.sql_review` and resource-group membership alone is no longer sufficient.
+
 ## Inspect
 
 List only SQL workflows currently assigned to this reviewer:
@@ -28,7 +32,7 @@ List only SQL workflows currently assigned to this reviewer:
 python3 scripts/archery_review.py list
 ```
 
-The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.13.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. A page that does not expose the target instance and database fails closed instead of guessing.
+The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.14.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. Modal headings are skipped so the workflow title is the workflow name, not a page dialog title. A page that does not expose the target instance and database fails closed instead of guessing.
 
 Inspect one workflow before any decision:
 
@@ -66,7 +70,7 @@ python3 scripts/archery_review.py reject \
 
 After approval, distinguish final approval from advancement to another approval group. After rejection, require `workflow_abort` plus a latest `审批不通过` log. Return the verified status, progress, latest log, and workflow URL.
 
-The approval audit-log label differs by release: Archery v1.9.0 and later write `审核通过` (`WorkflowAction.PASS.label`), earlier releases wrote `审批通过`. The client accepts both when verifying the decision it just recorded.
+The approval audit-log label differs by release: Archery v1.9.0 and later write `审核通过` (`WorkflowAction.PASS.label`), earlier releases wrote `审批通过`. The client accepts both when verifying the decision it just recorded. Since v1.14.0 the same log records the next approval group by name instead of its database id; the client only verifies the label and the remark, so both forms are accepted.
 
 ## Safety Boundary
 

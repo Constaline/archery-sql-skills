@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Archery v1.13.0 SQL check and workflow submission client."""
+"""Deterministic Archery v1.14.0 SQL check and workflow submission client."""
 
 import argparse
 import hashlib
@@ -30,6 +30,24 @@ SQL_CHECK_PATH = "/api/v1/workflow/sqlcheck/"
 WORKFLOW_PATH = "/api/v1/workflow/"
 VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
 REST_API_AVAILABLE_FROM = "1.9.0"
+
+# Archery answers POST /authenticate/ with a 300-second challenge session key in
+# "data" when the account has 2FA configured or the site enables enforce_2fa: the
+# browser copies that key into the sessionid cookie and finishes OTP verification on
+# /login/2fa/ and /api/v1/user/2fa/verify/. This client supports password-only login
+# and stops at the challenge.
+TWO_FACTOR_ROUTE = "/login/2fa/"
+TWO_FACTOR_MESSAGE = (
+    "Archery accepted the password but requires two-factor verification at {} "
+    "(Google Authenticator TOTP or SMS); this skill only supports password-only "
+    "login. Disable 2FA for this account or clear the site-wide enforce_2fa system "
+    "parameter before using it."
+).format(TWO_FACTOR_ROUTE)
+NO_SESSION_MESSAGE = (
+    "Archery accepted the password but issued no session cookie, so the login "
+    "did not complete. Archery returns a two-factor challenge session instead of a "
+    "login session when 2FA applies to the account."
+)
 
 
 class ArcheryError(RuntimeError):
@@ -117,6 +135,17 @@ def detect_version(body):
     return match.group(1) if match else None
 
 
+def reject_two_factor_challenge(result):
+    """Fail closed when /authenticate/ answered with a two-factor challenge.
+
+    Archery returns the challenge session key in ``data`` and sets no session cookie;
+    a complete password login answers ``data`` null and sets the cookie itself.
+    """
+    challenge = result.get("data")
+    if isinstance(challenge, str) and challenge.strip():
+        raise ArcheryError(TWO_FACTOR_MESSAGE)
+
+
 def _verified_ssl_context():
     default_paths = ssl.get_default_verify_paths()
     if default_paths.cafile:
@@ -185,6 +214,12 @@ class ArcheryClient:
                     "; Archery exposes these REST endpoints from v{} onwards, so this "
                     "server is most likely v1.8.x".format(REST_API_AVAILABLE_FROM)
                 )
+            if error.code == 403 and path_shown.startswith("/api/v1/"):
+                message += (
+                    "; Archery requires the sql.sql_submit permission on the submitting "
+                    "account for both endpoints and rejects a missing or stale CSRF "
+                    "token with the same status"
+                )
             raise ArcheryError(message) from None
         except urllib.error.URLError as error:
             raise ArcheryError("Unable to reach Archery: {}".format(error.reason)) from None
@@ -223,13 +258,9 @@ class ArcheryClient:
         result = self._json(body, "login")
         if result.get("status") != 0:
             raise ArcheryError("Archery login failed: {}".format(result.get("msg", "unknown error")))
+        reject_two_factor_challenge(result)
         if not self._cookie("sessionid"):
-            raise ArcheryError(
-                "Archery issued no session cookie. Archery v1.9.0 and later return a "
-                "two-factor challenge session instead of a login session when 2FA is "
-                "enabled for the account or enforced site-wide; this skill only supports "
-                "password-only login."
-            )
+            raise ArcheryError(NO_SESSION_MESSAGE)
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
 
         _, final_url, self.submit_page = self._request("/submitsql/")

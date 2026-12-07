@@ -57,7 +57,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             self._send(200, body, headers={"Set-Cookie": "csrftoken=test-csrf; Path=/"})
         elif parsed.path == "/submitsql/" and self._authenticated():
             body = (
-                '<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>'
+                '<p><strong>&copy; Archery</strong>&nbsp;(v1.14.0)</p>'
                 '<form id="form-submitsql"><select id="group_name">'
                 '<option value="engineering" group-id="3">Engineering</option>'
                 "</select></form>"
@@ -190,9 +190,9 @@ class ArcheryClientTests(unittest.TestCase):
         )
         self.assertEqual(self.client.instances("engineering")[0]["id"], 6)
         self.assertEqual(self.client.databases("test-write-instance"), ["app_db"])
-        self.assertEqual(self.client.server_version, "1.13.0")
+        self.assertEqual(self.client.server_version, "1.14.0")
 
-    def test_check_and_submit_use_the_v1130_rest_api(self):
+    def test_check_and_submit_use_the_v1140_rest_api(self):
         sql = "ALTER TABLE t ADD COLUMN c INT;"
         check = self.client.check(sql, 6, "app_db")
         self.assertEqual(check["warning_count"], 0)
@@ -387,7 +387,7 @@ class DeterministicGateTests(unittest.TestCase):
 
 
 class RestContractTests(unittest.TestCase):
-    """The v1.13.0 change: form endpoints became the REST API."""
+    """Lock the v1.14.0 REST API contract and the removed v1.8.x form endpoints."""
 
     def client(self):
         return archery_client.ArcheryClient(
@@ -442,8 +442,10 @@ class RestContractTests(unittest.TestCase):
             with self.assertRaisesRegex(archery_client.ArcheryError, "workflow ID"):
                 client.submit("UPDATE t SET a = 1;", "t", 3, 6, "app_db")
 
-    def test_login_challenge_without_session_cookie_names_two_factor(self):
-        client = self.client()
+    def test_login_two_factor_challenge_fails_closed(self):
+        client = archery_client.ArcheryClient(
+            "http://archery.invalid", "test-user", "test-password"
+        )
         responses = {
             "/login/": (
                 200,
@@ -459,15 +461,68 @@ class RestContractTests(unittest.TestCase):
         with mock.patch.object(
             client, "_request", side_effect=lambda path, **_kwargs: responses[path]
         ):
-            with self.assertRaisesRegex(archery_client.ArcheryError, "two-factor"):
+            with self.assertRaisesRegex(archery_client.ArcheryError, "two-factor") as caught:
+                client.login()
+        self.assertIn(archery_client.TWO_FACTOR_ROUTE, str(caught.exception))
+        self.assertIn("enforce_2fa", str(caught.exception))
+
+    def test_password_login_without_a_session_cookie_fails_closed(self):
+        client = archery_client.ArcheryClient(
+            "http://archery.invalid", "test-user", "test-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="login-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps({"status": 0, "msg": "ok", "data": None}),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_client.ArcheryError, "no session cookie"):
+                client.login()
+
+    def test_locked_account_reports_the_server_message(self):
+        client = archery_client.ArcheryClient(
+            "http://archery.invalid", "test-user", "test-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="login-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps(
+                    {
+                        "status": 3,
+                        "msg": "登录失败超过限制，该账号已被锁定！请等候大约300秒再试",
+                        "data": "",
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_client.ArcheryError, "锁定"):
                 client.login()
 
     def test_detects_server_version_from_footer(self):
         self.assertEqual(
             archery_client.detect_version(
-                "<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>"
+                "<p><strong>&copy; Archery</strong>&nbsp;(v1.14.0)</p>"
             ),
-            "1.13.0",
+            "1.14.0",
         )
         self.assertIsNone(archery_client.detect_version("<p>no footer</p>"))
 

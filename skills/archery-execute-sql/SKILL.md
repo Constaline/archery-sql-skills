@@ -1,6 +1,6 @@
 ---
 name: archery-execute-sql
-description: Inspect and immediately execute one finally approved UPDATE or INSERT workflow through a configured Archery v1.13.0 service. Use when the user asks to run, execute, release, or上线 an approved SQL workflow through Archery. Require a fresh fingerprint, explicit confirmation, a matching environment-backed token, fewer than 50 affected rows, and deterministic UPDATE ID guards; always reject DELETE.
+description: Inspect and immediately execute one finally approved UPDATE or INSERT workflow through a configured Archery v1.14.0 service. Use when the user asks to run, execute, release, or上线 an approved SQL workflow through Archery. Require a fresh fingerprint, explicit confirmation, a matching environment-backed token, fewer than 50 affected rows, and deterministic UPDATE ID guards; always reject DELETE.
 ---
 
 # Archery SQL Execution
@@ -26,6 +26,11 @@ values. Never inspect, print, persist, place in command arguments, or include th
 answer. Do not fall back to query, submission, or review credentials. Treat the token as an
 accidental-execution guard, not as protection against a process that can read the environment.
 
+Archery answers `POST /authenticate/` with a 300-second challenge session key in `data` instead of
+a login session when the account has 2FA enabled or the site sets `enforce_2fa`. The client
+supports password-only login and fails closed before `/login/2fa/`; report the error and stop
+rather than attempting 2FA.
+
 ## Inspect
 
 Always inspect exactly one workflow immediately before execution:
@@ -34,7 +39,7 @@ Always inspect exactly one workflow immediately before execution:
 python3 scripts/archery_execute.py show --workflow-id 16408
 ```
 
-The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.13.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. The target database is required: a page that does not expose it fails closed rather than matching review rows against an unknown database.
+The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.14.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. Modal headings are skipped so the workflow title is the workflow name. The target database is required: a page that does not expose it fails closed rather than matching review rows against an unknown database.
 
 Report the workflow ID, title, submitter, instance, database, resource group, backup choice,
 execution window, exact SQL, every review row, warnings, errors, total affected rows, policy
@@ -47,7 +52,10 @@ Require all of the following:
 
 1. Status is exactly `workflow_review_pass`; all other states are ineligible.
 2. The authenticated dedicated executor currently has Archery execution permission and did not
-   submit the workflow.
+   submit the workflow. Archery v1.14.0 grants `/execute/` through `sql.sql_execute` or the
+   resource-group-scoped `sql.sql_execute_for_resource_group`; the detail page's `btnExecuteOnly`
+   already reflects the server-side `can_execute` decision, so a page without that button is
+   ineligible.
 3. Every statement is `UPDATE` or `INSERT`. Always reject `DELETE`, DDL, SELECT, CTE, and other
    SQL types.
 4. Every `UPDATE` has a nonempty `WHERE` containing `id = <literal>` or

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review pending Archery v1.13.0 SQL workflows without executing them."""
+"""Review pending Archery v1.14.0 SQL workflows without executing them."""
 
 import argparse
 import hashlib
@@ -37,9 +37,27 @@ REJECTION_LOG_LABEL = "审批不通过"
 APPROVAL_SECTION_HEADING = "审批流"
 VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
 
+# Archery answers POST /authenticate/ with a 300-second challenge session key in
+# "data" when the account has 2FA configured or the site enables enforce_2fa: the
+# browser copies that key into the sessionid cookie and finishes OTP verification on
+# /login/2fa/ and /api/v1/user/2fa/verify/. This client supports password-only login
+# and stops at the challenge.
+TWO_FACTOR_ROUTE = "/login/2fa/"
+TWO_FACTOR_MESSAGE = (
+    "Archery accepted the password but requires two-factor verification at {} "
+    "(Google Authenticator TOTP or SMS); this skill only supports password-only "
+    "login. Disable 2FA for this account or clear the site-wide enforce_2fa system "
+    "parameter before using it."
+).format(TWO_FACTOR_ROUTE)
+NO_SESSION_MESSAGE = (
+    "Archery accepted the password but issued no session cookie, so the login "
+    "did not complete. Archery returns a two-factor challenge session instead of a "
+    "login session when 2FA applies to the account."
+)
+
 # Column labels of the "其他信息" summary table. Resolving cells through the table
 # header keeps one parser working across template revisions: Archery v1.8.0 renders
-# 12 cells with the approval chain inline, v1.13.0 renders 10 cells and moves the
+# 12 cells with the approval chain inline, v1.14.0 renders 10 cells and moves the
 # approval chain above the table.
 SUMMARY_LABELS = {
     "发起人": "submitter",
@@ -144,6 +162,7 @@ class _WorkflowDetailParser(HTMLParser):
         self.display_parts = []
         self.headers = []
         self.cells = []
+        self.summary_headers = []
         self.flow_parts = []
         self.current_group_parts = []
         self.current_reviewer_parts = []
@@ -169,8 +188,10 @@ class _WorkflowDetailParser(HTMLParser):
         element_id = attrs.get("id")
         classes = (attrs.get("class") or "").split()
 
-        if tag == "h4":
-            # Every section starts with a heading, so this also ends the approval block.
+        if tag == "h4" and "modal-title" not in classes:
+            # Every content section starts with an <h4>, so this also ends the approval
+            # block. Modal headings (base.html renders three before the content block)
+            # must not be mistaken for the workflow title.
             self._capture_flow = False
             self._in_heading = True
             self._heading_parts = []
@@ -194,6 +215,10 @@ class _WorkflowDetailParser(HTMLParser):
             self._header_parts = []
         elif tag == "tr" and "success" in classes:
             self._in_summary_row = True
+            # Freeze the headings seen so far: the summary table is the only table above
+            # this row, while detail.html renders another <thead> (操作信息) later that
+            # must not be able to unmap the summary columns.
+            self.summary_headers = list(self.headers)
         elif tag == "td" and self._in_summary_row:
             self._in_cell = True
             self._cell_parts = []
@@ -268,7 +293,7 @@ class _WorkflowDetailParser(HTMLParser):
         status = _clean_text("".join(self.status_parts))
         if not status:
             raise ReviewError("Workflow detail page did not expose the workflow status")
-        summary = _summary_fields(self.headers, self.cells)
+        summary = _summary_fields(self.summary_headers or self.headers, self.cells)
         missing = [
             name for name in REQUIRED_SUMMARY_FIELDS if not summary.get(name)
         ]
@@ -319,7 +344,7 @@ def _summary_fields(headers, cells):
 def _current_approval(group_text):
     """Return the group name of the current approval node.
 
-    v1.13.0 renders the chain as ``<u class="text-danger">group(<span>reviewers</span>)</u>``,
+    v1.14.0 renders the chain as ``<u class="text-danger">group(<span>reviewers</span>)</u>``,
     so the group name is the text before the opening parenthesis.
     """
     return _clean_text(group_text).split("(")[0].strip()
@@ -341,6 +366,17 @@ def detect_version(body):
     """Return the Archery release from the page footer, or None when absent."""
     match = VERSION_PATTERN.search(body)
     return match.group(1) if match else None
+
+
+def reject_two_factor_challenge(result):
+    """Fail closed when /authenticate/ answered with a two-factor challenge.
+
+    Archery returns the challenge session key in ``data`` and sets no session cookie;
+    a complete password login answers ``data`` null and sets the cookie itself.
+    """
+    challenge = result.get("data")
+    if isinstance(challenge, str) and challenge.strip():
+        raise ReviewError(TWO_FACTOR_MESSAGE)
 
 
 def _verified_ssl_context():
@@ -507,6 +543,12 @@ class ArcheryReviewClient:
             message = "Archery returned HTTP {} for {}: {}".format(
                 error.code, urllib.parse.urlparse(url).path, _compact_html(body)
             )
+            if error.code == 403:
+                message += (
+                    "; Archery requires the sql.sql_review permission for the review "
+                    "endpoints and rejects a missing or stale CSRF token with the same "
+                    "status"
+                )
             if mutation and error.code >= 500:
                 raise ReviewOutcomeUnknown(
                     message + "; review outcome is unknown, do not retry automatically"
@@ -551,13 +593,9 @@ class ArcheryReviewClient:
             raise ReviewError(
                 "Archery login failed: {}".format(result.get("msg", "unknown error"))
             )
+        reject_two_factor_challenge(result)
         if not self._cookie("sessionid"):
-            raise ReviewError(
-                "Archery issued no session cookie. Archery v1.9.0 and later return a "
-                "two-factor challenge session instead of a login session when 2FA is "
-                "enabled for the account or enforced site-wide; this skill only supports "
-                "password-only login."
-            )
+            raise ReviewError(NO_SESSION_MESSAGE)
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
         _, final_url, body = self._request("/workflow/")
         if urllib.parse.urlparse(final_url).path not in ("/workflow", "/workflow/"):

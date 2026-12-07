@@ -123,7 +123,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
 
     @classmethod
     def _detail_html(cls):
-        """Render the Archery v1.13.0 detail page shape (10 summary cells)."""
+        """Render the Archery v1.14.0 detail page shape (10 summary cells)."""
         item = cls.workflow
         execute_button = (
             '<input id="btnExecuteOnly" type="button" value="立即执行">'
@@ -189,7 +189,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 b'<table id="sqlaudit-list"></table>'
-                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>",
+                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.14.0)</p>",
             )
         elif parsed.path == "/detail/{}/".format(item["workflow_id"]) and self._authenticated():
             self._send(200, self._detail_html())
@@ -545,7 +545,7 @@ class ArcheryExecuteClientTests(unittest.TestCase):
 
 
 class DetailPageContractTests(unittest.TestCase):
-    """Lock the v1.13.0 detail page contract and the v1.8.0 fallback it replaced."""
+    """Lock the v1.14.0 detail page contract and the v1.8.0 fallback it replaced."""
 
     LEGACY_CELLS = (
         "Legacy Zhang",
@@ -562,7 +562,7 @@ class DetailPageContractTests(unittest.TestCase):
         "DML",
     )
 
-    V113_CELLS = (
+    V114_CELLS = (
         "Legacy Zhang",
         "legacy-instance",
         "legacy_db",
@@ -611,8 +611,8 @@ class DetailPageContractTests(unittest.TestCase):
             ]
         )
 
-    def test_reads_v1130_page_through_header_labels(self):
-        detail = self.parse(self.page(SUMMARY_HEADERS, self.V113_CELLS))
+    def test_reads_v1140_page_through_header_labels(self):
+        detail = self.parse(self.page(SUMMARY_HEADERS, self.V114_CELLS))
         self.assertEqual(detail["title"], "Legacy title")
         self.assertEqual(detail["instance"], "legacy-instance")
         self.assertEqual(detail["database"], "legacy_db")
@@ -621,6 +621,47 @@ class DetailPageContractTests(unittest.TestCase):
         self.assertEqual(detail["status"], "workflow_review_pass")
         self.assertTrue(detail["can_execute"])
 
+
+    def test_modal_headings_do_not_become_the_workflow_title(self):
+        page = (
+            '<h4 class="modal-title" id="myModalLabel1">两步验证</h4>'
+            '<h4 class="modal-title" id="myModalLabel2">验证当前用户密码</h4>'
+            + self.page(SUMMARY_HEADERS, self.V114_CELLS)
+        )
+        self.assertEqual(self.parse(page)["title"], "Legacy title")
+
+    def test_late_second_thead_keeps_header_mapping(self):
+        headers = (
+            "数据库",
+            "目标实例",
+            "发起人",
+            "发起时间",
+            "可执行时间范围",
+            "结束时间",
+            "备份",
+            "当前状态",
+            "组",
+            "类型",
+        )
+        cells = (
+            "legacy_db",
+            "legacy-instance",
+            "Legacy Zhang",
+            "2026-09-02 10:00",
+            "无限制",
+            "None",
+            "是",
+            "审核通过",
+            "engineering",
+            "DML",
+        )
+        page = self.page(headers, cells) + (
+            "<table><thead><tr><th>操作信息</th></tr></thead>"
+            "<tbody><tr><td>审批备注: ok</td></tr></tbody></table>"
+        )
+        detail = self.parse(page)
+        self.assertEqual(detail["database"], "legacy_db")
+        self.assertEqual(detail["instance"], "legacy-instance")
     def test_reads_legacy_v180_page_without_a_header_row(self):
         detail = self.parse(self.page((), self.LEGACY_CELLS))
         self.assertEqual(detail["instance"], "legacy-instance")
@@ -645,7 +686,7 @@ class DetailPageContractTests(unittest.TestCase):
             "<table><thead><tr>{}</tr></thead><tbody><tr class=\"success\">{}</tr>"
             "</tbody></table>".format(
                 "".join("<th>{}</th>".format(label) for label in SUMMARY_HEADERS),
-                "".join("<td>{}</td>".format(value) for value in self.V113_CELLS),
+                "".join("<td>{}</td>".format(value) for value in self.V114_CELLS),
             )
         )
         with self.assertRaisesRegex(archery_execute.ExecuteError, "workflow status"):
@@ -654,13 +695,13 @@ class DetailPageContractTests(unittest.TestCase):
     def test_detects_server_version_from_footer(self):
         self.assertEqual(
             archery_execute.detect_version(
-                "<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>"
+                "<p><strong>&copy; Archery</strong>&nbsp;(v1.14.0)</p>"
             ),
-            "1.13.0",
+            "1.14.0",
         )
         self.assertIsNone(archery_execute.detect_version("<p>no footer</p>"))
 
-    def test_login_challenge_without_session_cookie_names_two_factor(self):
+    def test_login_two_factor_challenge_fails_closed(self):
         client = archery_execute.ArcheryExecuteClient(
             "http://archery.invalid", "executor", "execute-password"
         )
@@ -679,7 +720,60 @@ class DetailPageContractTests(unittest.TestCase):
         with mock.patch.object(
             client, "_request", side_effect=lambda path, **_kwargs: responses[path]
         ):
-            with self.assertRaisesRegex(archery_execute.ExecuteError, "two-factor"):
+            with self.assertRaisesRegex(archery_execute.ExecuteError, "two-factor") as caught:
+                client.login()
+        self.assertIn(archery_execute.TWO_FACTOR_ROUTE, str(caught.exception))
+        self.assertIn("enforce_2fa", str(caught.exception))
+
+    def test_password_login_without_a_session_cookie_fails_closed(self):
+        client = archery_execute.ArcheryExecuteClient(
+            "http://archery.invalid", "executor", "execute-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="login-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps({"status": 0, "msg": "ok", "data": None}),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_execute.ExecuteError, "no session cookie"):
+                client.login()
+
+    def test_locked_account_reports_the_server_message(self):
+        client = archery_execute.ArcheryExecuteClient(
+            "http://archery.invalid", "executor", "execute-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="login-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps(
+                    {
+                        "status": 3,
+                        "msg": "登录失败超过限制，该账号已被锁定！请等候大约300秒再试",
+                        "data": "",
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_execute.ExecuteError, "锁定"):
                 client.login()
 
 

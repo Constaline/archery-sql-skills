@@ -53,7 +53,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 b'<form id="form-sqlquery"></form>'
-                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>",
+                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.14.0)</p>",
             )
         elif parsed.path == "/group/user_all_instances/" and self._authenticated():
             body = json.dumps(
@@ -155,13 +155,13 @@ class ArcheryQueryClientTests(unittest.TestCase):
         self.assertEqual(self.client.databases("test-query-instance"), ["app_db"])
 
     def test_reports_the_connected_server_version(self):
-        self.assertEqual(self.client.server_version, "1.13.0")
+        self.assertEqual(self.client.server_version, "1.14.0")
         self.assertEqual(
             archery_query.detect_version("<p>&copy; Archery&nbsp;(v1.12.4)</p>"), "1.12.4"
         )
         self.assertIsNone(archery_query.detect_version("<p>no footer</p>"))
 
-    def test_login_challenge_without_session_cookie_names_two_factor(self):
+    def test_login_two_factor_challenge_fails_closed(self):
         client = archery_query.ArcheryQueryClient(
             "http://archery.invalid", "query-user", "query-password"
         )
@@ -180,7 +180,60 @@ class ArcheryQueryClientTests(unittest.TestCase):
         with mock.patch.object(
             client, "_request", side_effect=lambda path, **_kwargs: responses[path]
         ):
-            with self.assertRaisesRegex(archery_query.QueryError, "two-factor"):
+            with self.assertRaisesRegex(archery_query.QueryError, "two-factor") as caught:
+                client.login()
+        self.assertIn(archery_query.TWO_FACTOR_ROUTE, str(caught.exception))
+        self.assertIn("enforce_2fa", str(caught.exception))
+
+    def test_password_login_without_a_session_cookie_fails_closed(self):
+        client = archery_query.ArcheryQueryClient(
+            "http://archery.invalid", "query-user", "query-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="initial-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps({"status": 0, "msg": "ok", "data": None}),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_query.QueryError, "no session cookie"):
+                client.login()
+
+    def test_locked_account_reports_the_server_message(self):
+        client = archery_query.ArcheryQueryClient(
+            "http://archery.invalid", "query-user", "query-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="initial-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps(
+                    {
+                        "status": 3,
+                        "msg": "登录失败超过限制，该账号已被锁定！请等候大约300秒再试",
+                        "data": "",
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_query.QueryError, "锁定"):
                 client.login()
 
     def test_query_uses_v18_form_protocol(self):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict read-only SELECT client for Archery v1.13.0."""
+"""Strict read-only SELECT client for Archery v1.14.0."""
 
 import argparse
 import html
@@ -22,6 +22,24 @@ DEFAULT_CONFIG = Path.home() / ".config" / "archery-sql-skills" / "config.json"
 CONFIG_SECTIONS = ("query", "submit", "review", "execute")
 MAX_SQL_BYTES = 1024 * 1024
 VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
+
+# Archery answers POST /authenticate/ with a 300-second challenge session key in
+# "data" when the account has 2FA configured or the site enables enforce_2fa: the
+# browser copies that key into the sessionid cookie and finishes OTP verification on
+# /login/2fa/ and /api/v1/user/2fa/verify/. This client supports password-only login
+# and stops at the challenge.
+TWO_FACTOR_ROUTE = "/login/2fa/"
+TWO_FACTOR_MESSAGE = (
+    "Archery accepted the password but requires two-factor verification at {} "
+    "(Google Authenticator TOTP or SMS); this skill only supports password-only "
+    "login. Disable 2FA for this account or clear the site-wide enforce_2fa system "
+    "parameter before using it."
+).format(TWO_FACTOR_ROUTE)
+NO_SESSION_MESSAGE = (
+    "Archery accepted the password but issued no session cookie, so the login "
+    "did not complete. Archery returns a two-factor challenge session instead of a "
+    "login session when 2FA applies to the account."
+)
 
 FORBIDDEN_TOKENS = {
     "ALTER",
@@ -92,6 +110,17 @@ def detect_version(body):
     """Return the Archery release from the page footer, or None when absent."""
     match = VERSION_PATTERN.search(body)
     return match.group(1) if match else None
+
+
+def reject_two_factor_challenge(result):
+    """Fail closed when /authenticate/ answered with a two-factor challenge.
+
+    Archery returns the challenge session key in ``data`` and sets no session cookie;
+    a complete password login answers ``data`` null and sets the cookie itself.
+    """
+    challenge = result.get("data")
+    if isinstance(challenge, str) and challenge.strip():
+        raise QueryError(TWO_FACTOR_MESSAGE)
 
 
 def _verified_ssl_context():
@@ -178,11 +207,17 @@ class ArcheryQueryClient:
                 )
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
-            raise QueryError(
-                "Archery returned HTTP {} for {}: {}".format(
-                    error.code, urllib.parse.urlparse(url).path, _compact_html(body)
+            path = urllib.parse.urlparse(url).path
+            message = "Archery returned HTTP {} for {}: {}".format(
+                error.code, path, _compact_html(body)
+            )
+            if error.code == 403:
+                message += (
+                    "; Archery answers 403 when the account lacks the sql.query_submit "
+                    "permission, has no query privilege for the target instance and "
+                    "database, or when the CSRF token was rejected"
                 )
-            ) from None
+            raise QueryError(message) from None
         except urllib.error.URLError as error:
             raise QueryError("Unable to reach Archery: {}".format(error.reason)) from None
 
@@ -215,13 +250,9 @@ class ArcheryQueryClient:
         result = self._json(body, "login")
         if result.get("status") != 0:
             raise QueryError("Archery login failed: {}".format(result.get("msg", "unknown error")))
+        reject_two_factor_challenge(result)
         if not self._cookie("sessionid"):
-            raise QueryError(
-                "Archery issued no session cookie. Archery v1.9.0 and later return a "
-                "two-factor challenge session instead of a login session when 2FA is "
-                "enabled for the account or enforced site-wide; this skill only supports "
-                "password-only login."
-            )
+            raise QueryError(NO_SESSION_MESSAGE)
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
 
         _, final_url, body = self._request("/sqlquery/")

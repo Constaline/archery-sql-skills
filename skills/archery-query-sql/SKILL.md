@@ -1,6 +1,6 @@
 ---
 name: archery-query-sql
-description: Execute read-only MySQL queries through a configured Archery v1.13.0 service. Use when the user asks to query, select, inspect, count, list, or explain data through Archery. Accept exactly one SELECT or EXPLAIN SELECT statement, enforce result limits, and reject all other SQL types.
+description: Execute read-only MySQL queries through a configured Archery v1.14.0 service. Use when the user asks to query, select, inspect, count, list, or explain data through Archery. Accept exactly one SELECT or EXPLAIN SELECT statement, enforce result limits, and reject all other SQL types.
 ---
 
 # Archery SQL Query
@@ -14,6 +14,10 @@ Require `ARCHERY_CONFIG_FILE` to identify the external shared configuration file
 ## Credentials
 
 Require `ARCHERY_USERNAME` and `ARCHERY_PASSWORD` from the process environment. On macOS, the client also accepts values from the login-session environment. Never print, persist, place in command arguments, or include either value in an answer.
+
+## Login
+
+Archery answers `POST /authenticate/` with a 300-second challenge session key in `data` instead of a login session when the account has 2FA enabled or the site sets `enforce_2fa`. The client supports password-only login and fails closed before `/login/2fa/`; report the error and stop rather than attempting 2FA. A locked account (`status: 3`) reports Archery's own lock message.
 
 ## Workflow
 
@@ -44,6 +48,7 @@ Require `ARCHERY_USERNAME` and `ARCHERY_PASSWORD` from the process environment. 
 - Permit exactly one statement beginning with `SELECT`, or `EXPLAIN SELECT`.
 - Reject `WITH`, `SHOW`, `DESC`, `DESCRIBE`, all DML/DDL, multiple statements, executable comments, `SELECT ... INTO`, locking reads, assignment operators, and dangerous functions.
 - Treat local validation as an additional fail-closed guard. Rely on Archery for authoritative query permission, SQL filtering, timeout, masking, and server-side row limits.
+- The Archery account needs `sql.menu_query` for the query page and `sql.query_submit` for `/query/`, plus a query privilege covering the target instance and database. Archery enforces this through `query_priv_check` and may cap rows below the requested limit; report a `status: 2` permission message unchanged instead of retrying elsewhere.
 - Never apply for query permission, change permissions, submit an approval workflow, or execute a write operation.
 - Do not persist query results or add them to the knowledge base unless the user explicitly requests it.
 - Do not expose cookies, CSRF tokens, credentials, or unrelated databases and rows in the final answer.

@@ -1,6 +1,6 @@
 ---
 name: archery-submit-sql
-description: Check MySQL SQL and submit an approval workflow to a configured Archery v1.13.0 service. Use when the user asks to validate SQL, inspect available Archery resource groups or databases, or submit an SQL approval order through Archery. Require explicit confirmation after server-side SQL checking; never approve or execute a workflow.
+description: Check MySQL SQL and submit an approval workflow to a configured Archery v1.14.0 service. Use when the user asks to validate SQL, inspect available Archery resource groups or databases, or submit an SQL approval order through Archery. Require explicit confirmation after server-side SQL checking; never approve or execute a workflow.
 ---
 
 # Archery SQL Submission
@@ -19,6 +19,10 @@ Require both environment variables before contacting Archery:
 - `ARCHERY_PASSWORD`
 
 Read credentials from the process environment. On macOS, the client also accepts values from the login-session environment. Never print, persist, interpolate into command arguments, or include either value in an answer. If either variable is absent, stop and report its name only.
+
+## Login
+
+Archery answers `POST /authenticate/` with a 300-second challenge session key in `data` instead of a login session when the account has 2FA enabled or the site sets `enforce_2fa`. The client supports password-only login and fails closed before `/login/2fa/`; report the error and stop rather than attempting 2FA.
 
 ## Workflow
 
@@ -62,7 +66,7 @@ Read credentials from the process environment. On macOS, the client also accepts
 - Use only instances allowed by the external `submit` configuration.
 - Verify the selected instance is writable in the chosen resource group and that the database exists before checking or submitting.
 - Recheck SQL immediately before submission. The Archery server also performs its own check.
-- Submit through the v1.13.0 REST API (`/api/v1/workflow/sqlcheck/` and `/api/v1/workflow/`). A missing endpoint reports the v1.9.0 minimum instead of silently retrying the removed v1.8.x form endpoints (`/simplecheck/`, `/autoreview/`).
+- Submit through the v1.14.0 REST API (`/api/v1/workflow/sqlcheck/` and `/api/v1/workflow/`). Both endpoints require `sql.sql_submit` on the submitting account and send `is_offline_export: 0` because v1.13.0 and later read that field directly. A missing endpoint reports the v1.9.0 minimum instead of silently retrying the removed v1.8.x form endpoints (`/simplecheck/`, `/autoreview/`).
 - Pass the resource group by its Archery `group_id`; a group whose ID the submission page does not expose is rejected rather than guessed from the group name.
 - Keep backup enabled unless the user explicitly requests otherwise.
 - Preserve all server errors in the result, but never expose cookies, CSRF tokens, usernames, or passwords.

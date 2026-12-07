@@ -1,6 +1,6 @@
 # Archery SQL Skills
 
-面向 Archery v1.13.0 的四个 SQL Agent Skill，适用于 Claude Code、Codex 和 Reasonix：
+面向 Archery v1.14.0 的四个 SQL Agent Skill，适用于 Claude Code、Codex 和 Reasonix：
 
 | Skill | 用途 | 写操作 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 ## 环境要求
 
 - Python 3.8 或更高版本
-- 可访问 Archery v1.13.0 服务
+- 可访问 Archery v1.14.0 服务
 - 与操作相匹配的 Archery 查询、提交、审批或执行权限
 - Claude Code 或 Codex
 
@@ -114,8 +114,8 @@ Agent 必须按 Skill 中的检查、预览和二次确认流程执行。配置�
 
 - 查询只接受一条 `SELECT` 或 `EXPLAIN SELECT`，默认最多 100 行，配置上限最多 1000 行。
 - 提交前执行 Archery 服务端检查；错误阻止提交，警告必须明确接受，检查后必须再次确认。
-- 提交使用 v1.13.0 的 REST 接口 `POST /api/v1/workflow/sqlcheck/` 与 `POST /api/v1/workflow/`；v1.8.x 的表单接口 `/simplecheck/`、`/autoreview/` 自 v1.9.0 起已移除，缺失时直接报错并提示最低版本，不会回退重试。
-- 这两个接口在 v1.13.0 中显式声明 `IsAuthenticated`，不受系统参数 `api_user_whitelist` 限制；若管理员把默认权限收紧为白名单，需要把提交账号加入该参数。
+- 提交使用 v1.14.0 的 REST 接口 `POST /api/v1/workflow/sqlcheck/` 与 `POST /api/v1/workflow/`；v1.8.x 的表单接口 `/simplecheck/`、`/autoreview/` 自 v1.9.0 起已移除，缺失时直接报错并提示最低版本，不会回退重试。
+- 这两个接口在 v1.14.0 中显式声明 `IsAuthenticated`，不受系统参数 `api_user_whitelist` 限制，但提交账号必须另有 `sql.sql_submit` 权限；若管理员把默认权限收紧为白名单，需要把提交账号加入该参数。
 - 资源组按 Archery 的 `group_id` 提交；页面未暴露组 ID 时报错，不按组名猜测。
 - 审批前重新读取完整工单并校验指纹；一次只通过或驳回一个工单。
 - 执行只接受已最终审批工单中的 `UPDATE` 或 `INSERT`，始终拒绝 `DELETE`。
@@ -139,12 +139,12 @@ python3 -m unittest -v skills/archery-execute-sql/scripts/test_archery_execute.p
 
 这些测试使用本地模拟服务，不会连接真实 Archery，也不会提交、审批或执行真实 SQL。
 
-每个 Skill 的测试都包含一组契约测试，同时锁定 v1.13.0 的页面/接口形状和仍在兼容的 v1.8.0 布局：
+每个 Skill 的测试都包含一组契约测试，同时锁定 v1.14.0 的页面/接口形状和仍在兼容的 v1.8.0 布局：
 
-| Skill | v1.13.0 契约 | 兼容旧版 |
+| Skill | v1.14.0 契约 | 兼容旧版 |
 | --- | --- | --- |
-| `archery-query-sql` | `/sqlquery/`、`/query/`、服务端版本页脚 | — |
-| `archery-submit-sql` | `POST /api/v1/workflow/sqlcheck/`、`POST /api/v1/workflow/`、`group-id` | REST 缺失时提示 v1.9.0 最低版本 |
-| `archery-review-sql` | 10 单元格详情页、`审核通过` 日志 | 12 单元格详情页、`审批通过` 日志 |
-| `archery-execute-sql` | 10 单元格详情页、`执行工单` 日志 | 12 单元格详情页 |
+| `archery-query-sql` | `/sqlquery/`、`/query/`、`sql.query_submit`、实例查询权限、服务端版本页脚 | — |
+| `archery-submit-sql` | `POST /api/v1/workflow/sqlcheck/`、`POST /api/v1/workflow/`、`sql.sql_submit`、`group-id`、`is_offline_export` | REST 缺失时提示 v1.9.0 最低版本 |
+| `archery-review-sql` | 10 单元格详情页、审批组归属校验、`审核通过` 日志 | 12 单元格详情页、`审批通过` 日志 |
+| `archery-execute-sql` | 10 单元格详情页、`sql.sql_execute`/`sql.sql_execute_for_resource_group`、`执行工单` 日志 | 12 单元格详情页 |
 
