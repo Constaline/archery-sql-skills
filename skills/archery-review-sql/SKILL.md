@@ -1,6 +1,6 @@
 ---
 name: archery-review-sql
-description: Inspect, approve, or reject pending SQL approval workflows through a configured Archery v1.8.0 service. Use when the user asks to list SQL review tasks, review a workflow/order, approve/pass a pending SQL workflow, or reject/deny one through Archery. Require a fresh detail preview and explicit confirmation of its fingerprint; never submit or execute SQL.
+description: Inspect, approve, or reject pending SQL approval workflows through a configured Archery v1.13.0 service. Use when the user asks to list SQL review tasks, review a workflow/order, approve/pass a pending SQL workflow, or reject/deny one through Archery. Require a fresh detail preview and explicit confirmation of its fingerprint; never submit or execute SQL.
 ---
 
 # Archery SQL Review
@@ -28,13 +28,15 @@ List only SQL workflows currently assigned to this reviewer:
 python3 scripts/archery_review.py list
 ```
 
+The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.13.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. A page that does not expose the target instance and database fails closed instead of guessing.
+
 Inspect one workflow before any decision:
 
 ```bash
 python3 scripts/archery_review.py show --workflow-id 16408
 ```
 
-Report the workflow ID, title, submitter, approval chain, current approval group, instance, database, resource group, SQL type, backup choice, execution window, exact SQL, review rows, warnings, errors, affected rows, logs, status, and fingerprint. Fail visibly if any portion is unavailable or inconsistent.
+Report the workflow ID, title, submitter, approval chain, current approval group and reviewers, instance, database, resource group, SQL type, backup choice, execution window, exact SQL, review rows, warnings, errors, affected rows, logs, status, and fingerprint. Fail visibly if any portion is unavailable or inconsistent.
 
 ## Decision Gate
 
@@ -63,6 +65,8 @@ python3 scripts/archery_review.py reject \
 ```
 
 After approval, distinguish final approval from advancement to another approval group. After rejection, require `workflow_abort` plus a latest `审批不通过` log. Return the verified status, progress, latest log, and workflow URL.
+
+The approval audit-log label differs by release: Archery v1.9.0 and later write `审核通过` (`WorkflowAction.PASS.label`), earlier releases wrote `审批通过`. The client accepts both when verifying the decision it just recorded.
 
 ## Safety Boundary
 

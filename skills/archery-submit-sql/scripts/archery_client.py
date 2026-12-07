@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Archery v1.8.0 SQL check and workflow submission client."""
+"""Deterministic Archery v1.13.0 SQL check and workflow submission client."""
 
 import argparse
 import hashlib
@@ -24,6 +24,13 @@ DEFAULT_CONFIG = Path.home() / ".config" / "archery-sql-skills" / "config.json"
 CONFIG_SECTIONS = ("query", "submit", "review", "execute")
 MAX_SQL_BYTES = 10 * 1024 * 1024
 
+# Archery moved SQL checking and workflow creation onto its REST API in v1.9.0.
+# The v1.8.x form endpoints (/simplecheck/, /autoreview/) no longer exist.
+SQL_CHECK_PATH = "/api/v1/workflow/sqlcheck/"
+WORKFLOW_PATH = "/api/v1/workflow/"
+VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
+REST_API_AVAILABLE_FROM = "1.9.0"
+
 
 class ArcheryError(RuntimeError):
     pass
@@ -36,6 +43,7 @@ class _PageParser(HTMLParser):
         self.groups = []
         self._in_group_select = False
         self._option_value = None
+        self._option_group_id = None
         self._option_text = []
 
     def handle_starttag(self, tag, attrs):
@@ -46,6 +54,7 @@ class _PageParser(HTMLParser):
             self._in_group_select = True
         elif tag == "option" and self._in_group_select:
             self._option_value = attrs.get("value")
+            self._option_group_id = attrs.get("group-id")
             self._option_text = []
 
     def handle_data(self, data):
@@ -57,11 +66,25 @@ class _PageParser(HTMLParser):
             value = self._option_value.strip()
             label = "".join(self._option_text).strip()
             if value:
-                self.groups.append({"name": value, "label": label or value})
+                self.groups.append(
+                    {
+                        "name": value,
+                        "label": label or value,
+                        "group_id": _integer(self._option_group_id),
+                    }
+                )
             self._option_value = None
+            self._option_group_id = None
             self._option_text = []
         elif tag == "select" and self._in_group_select:
             self._in_group_select = False
+
+
+def _integer(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _compact_html(body):
@@ -70,6 +93,28 @@ def _compact_html(body):
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", html.unescape(text)).strip()
     return text[:800] or "empty response"
+
+
+def _api_error_detail(body):
+    """Render a DRF error body as one readable line."""
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return _compact_html(body)
+    if isinstance(payload, dict):
+        details = []
+        for key, value in payload.items():
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            details.append(text if key in ("detail", "errors") else "{}: {}".format(key, text))
+        if details:
+            return "; ".join(details)
+    return json.dumps(payload, ensure_ascii=False)[:800]
+
+
+def detect_version(body):
+    """Return the Archery release from the page footer, or None when absent."""
+    match = VERSION_PATTERN.search(body)
+    return match.group(1) if match else None
 
 
 def _verified_ssl_context():
@@ -83,6 +128,9 @@ def _verified_ssl_context():
 
 
 class ArcheryClient:
+    # Filled in by login() from the authenticated page footer.
+    server_version = None
+
     def __init__(self, base_url, username, password, timeout=30):
         self.base_url = base_url.rstrip("/")
         self.username = username
@@ -94,6 +142,7 @@ class ArcheryClient:
             urllib.request.HTTPSHandler(context=_verified_ssl_context()),
         )
         self.csrf_token = None
+        self.server_version = None
         self.submit_page = None
 
     def _cookie(self, name):
@@ -102,11 +151,14 @@ class ArcheryClient:
                 return cookie.value
         return None
 
-    def _request(self, path, method="GET", fields=None):
+    def _request(self, path, method="GET", fields=None, json_payload=None):
         url = urllib.parse.urljoin(self.base_url + "/", path.lstrip("/"))
         data = None
         headers = {"Accept": "application/json, text/html;q=0.9"}
-        if fields is not None:
+        if json_payload is not None:
+            data = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif fields is not None:
             data = urllib.parse.urlencode(fields, doseq=True).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         if method != "GET" and self.csrf_token:
@@ -119,11 +171,21 @@ class ArcheryClient:
                 return response.status, response.geturl(), body
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
-            raise ArcheryError(
-                "Archery returned HTTP {} for {}: {}".format(
-                    error.code, urllib.parse.urlparse(url).path, _compact_html(body)
+            path_shown = urllib.parse.urlparse(url).path
+            detail = (
+                _api_error_detail(body)
+                if json_payload is not None
+                else _compact_html(body)
+            )
+            message = "Archery returned HTTP {} for {}: {}".format(
+                error.code, path_shown, detail
+            )
+            if error.code == 404 and path_shown.startswith("/api/v1/"):
+                message += (
+                    "; Archery exposes these REST endpoints from v{} onwards, so this "
+                    "server is most likely v1.8.x".format(REST_API_AVAILABLE_FROM)
                 )
-            ) from None
+            raise ArcheryError(message) from None
         except urllib.error.URLError as error:
             raise ArcheryError("Unable to reach Archery: {}".format(error.reason)) from None
 
@@ -137,6 +199,11 @@ class ArcheryClient:
                     action, _compact_html(body)
                 )
             ) from None
+
+    def _api(self, path, payload, action):
+        """POST a JSON payload to the Archery REST API and return the decoded body."""
+        _, _, body = self._request(path, method="POST", json_payload=payload)
+        return self._json(body, action)
 
     def login(self):
         _, final_url, body = self._request("/login/")
@@ -157,7 +224,12 @@ class ArcheryClient:
         if result.get("status") != 0:
             raise ArcheryError("Archery login failed: {}".format(result.get("msg", "unknown error")))
         if not self._cookie("sessionid"):
-            raise ArcheryError("Archery login succeeded without a session cookie")
+            raise ArcheryError(
+                "Archery issued no session cookie. Archery v1.9.0 and later return a "
+                "two-factor challenge session instead of a login session when 2FA is "
+                "enabled for the account or enforced site-wide; this skill only supports "
+                "password-only login."
+            )
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
 
         _, final_url, self.submit_page = self._request("/submitsql/")
@@ -165,6 +237,7 @@ class ArcheryClient:
             raise ArcheryError("SQL submission page is unavailable after login")
         if 'id="form-submitsql"' not in self.submit_page:
             raise ArcheryError("Authenticated page does not contain the SQL submission form")
+        self.server_version = detect_version(self.submit_page)
 
     def groups(self):
         if self.submit_page is None:
@@ -173,6 +246,13 @@ class ArcheryClient:
         parser.feed(self.submit_page)
         if not parser.groups:
             raise ArcheryError("No writable Archery resource groups were found")
+        missing = [group["name"] for group in parser.groups if not group.get("group_id")]
+        if missing:
+            raise ArcheryError(
+                "Archery did not expose a resource group ID for: {}".format(
+                    ", ".join(missing)
+                )
+            )
         return parser.groups
 
     def instances(self, group_name):
@@ -196,61 +276,70 @@ class ArcheryClient:
             raise ArcheryError("Database discovery failed: {}".format(result.get("msg", "unknown error")))
         return result.get("data", [])
 
-    def check(self, sql, instance_name, database):
-        _, _, body = self._request(
-            "/simplecheck/",
-            method="POST",
-            fields={
-                "sql_content": sql,
-                "instance_name": instance_name,
+    def check(self, sql, instance_id, database):
+        """Run the server-side SQL check through the Archery REST API."""
+        data = self._api(
+            SQL_CHECK_PATH,
+            {
+                "instance_id": int(instance_id),
                 "db_name": database,
+                "full_sql": sql,
             },
+            "SQL check",
         )
-        result = self._json(body, "SQL check")
-        if result.get("status") != 0:
-            raise ArcheryError("SQL check failed: {}".format(result.get("msg", "unknown error")))
-        data = result.get("data") or {}
         return {
-            "warning_count": int(data.get("CheckWarningCount", 0)),
-            "error_count": int(data.get("CheckErrorCount", 0)),
-            "rows": data.get("rows", []),
+            "warning_count": int(data.get("warning_count") or 0),
+            "error_count": int(data.get("error_count") or 0),
+            "rows": data.get("rows") or [],
+            "affected_rows": data.get("affected_rows"),
+            "syntax_type": data.get("syntax_type"),
+            "is_critical": bool(data.get("is_critical", False)),
         }
 
     def submit(
         self,
         sql,
         title,
-        group_name,
-        instance_name,
+        group_id,
+        instance_id,
         database,
         demand_url="",
         backup=True,
         run_date_start="",
         run_date_end="",
     ):
-        _, final_url, body = self._request(
-            "/autoreview/",
-            method="POST",
-            fields={
+        """Create the approval workflow through the Archery REST API."""
+        data = self._api(
+            WORKFLOW_PATH,
+            {
+                "workflow": {
+                    "workflow_name": title,
+                    "demand_url": demand_url,
+                    "group_id": int(group_id),
+                    "instance": int(instance_id),
+                    "db_name": database,
+                    "is_backup": bool(backup),
+                    "run_date_start": run_date_start,
+                    "run_date_end": run_date_end,
+                    "is_offline_export": 0,
+                },
                 "sql_content": sql,
-                "workflow_name": title,
-                "demand_url": demand_url,
-                "group_name": group_name,
-                "instance_name": instance_name,
-                "db_name": database,
-                "is_backup": "True" if backup else "False",
-                "run_date_start": run_date_start,
-                "run_date_end": run_date_end,
             },
+            "workflow submission",
         )
-        match = re.search(r"/detail/(\d+)/?$", urllib.parse.urlparse(final_url).path)
-        if not match:
+        workflow_id = _integer(data.get("workflow_id"))
+        if workflow_id is None or workflow_id < 1:
             raise ArcheryError(
-                "Workflow submission did not reach a detail page: {}".format(
-                    _compact_html(body)
+                "Archery did not return a workflow ID: {}".format(
+                    json.dumps(data, ensure_ascii=False)[:800]
                 )
             )
-        return {"workflow_id": int(match.group(1)), "url": final_url}
+        return {
+            "workflow_id": workflow_id,
+            "url": urllib.parse.urljoin(
+                self.base_url + "/", "detail/{}/".format(workflow_id)
+            ),
+        }
 
 
 def load_config(path):
@@ -372,22 +461,27 @@ def target_context(client, config, instance, database, requested_group=None):
             and item.get("instance_name") == instance["instance_name"]
             for item in remote_instances
         ):
-            available.append(group["name"])
+            available.append(group)
     if requested_group:
-        if requested_group not in available:
+        matches = [group for group in available if group["name"] == requested_group]
+        if not matches:
             raise ArcheryError("Instance is not writable in resource group: {}".format(requested_group))
-        group_name = requested_group
+        selected = matches[0]
     elif len(available) == 1:
-        group_name = available[0]
+        selected = available[0]
     elif not available:
         raise ArcheryError("Configured instance is not writable in any available resource group")
     else:
-        raise ArcheryError("Resource group is ambiguous; choose one of: {}".format(", ".join(available)))
+        raise ArcheryError(
+            "Resource group is ambiguous; choose one of: {}".format(
+                ", ".join(group["name"] for group in available)
+            )
+        )
 
     databases = client.databases(instance["instance_name"])
     if database not in databases:
         raise ArcheryError("Database is not available on the selected instance: {}".format(database))
-    return group_name, available
+    return selected, [group["name"] for group in available]
 
 
 def parser():
@@ -434,13 +528,19 @@ def run(args):
         groups = []
         for group in client.groups():
             groups.append({**group, "instances": client.instances(group["name"])})
-        return {"ok": True, "action": "inspect", "groups": groups}
+        return {
+            "ok": True,
+            "action": "inspect",
+            "archery_version": client.server_version,
+            "groups": groups,
+        }
 
     instance = resolve_instance(config, args.instance)
     if args.command == "databases":
         return {
             "ok": True,
             "action": "databases",
+            "archery_version": client.server_version,
             "instance": instance,
             "databases": client.databases(instance["instance_name"]),
         }
@@ -449,22 +549,26 @@ def run(args):
     database = args.database or config.get("default_database")
     if not database:
         raise ArcheryError("Database is required")
-    group_name, available_groups = target_context(
-        client, config, instance, database, args.group
-    )
-    check_result = client.check(sql, instance["instance_name"], database)
+    group, available_groups = target_context(client, config, instance, database, args.group)
+    check_result = client.check(sql, instance["id"], database)
     digest = sql_sha256(sql)
     common = {
         "sql_sha256": digest,
         "instance": instance,
         "database": database,
-        "resource_group": group_name,
+        "resource_group": group["name"],
+        "resource_group_id": group["group_id"],
         "available_resource_groups": available_groups,
         "check": check_result,
     }
 
     if args.command == "check":
-        return {"ok": check_result["error_count"] == 0, "action": "check", **common}
+        return {
+            "ok": check_result["error_count"] == 0,
+            "action": "check",
+            "archery_version": client.server_version,
+            **common,
+        }
 
     if not args.title.strip():
         raise ArcheryError("Workflow title is required")
@@ -477,15 +581,21 @@ def run(args):
     workflow = client.submit(
         sql=sql,
         title=args.title,
-        group_name=group_name,
-        instance_name=instance["instance_name"],
+        group_id=group["group_id"],
+        instance_id=instance["id"],
         database=database,
         demand_url=args.demand_url,
         backup=not args.no_backup,
         run_date_start=args.run_date_start,
         run_date_end=args.run_date_end,
     )
-    return {"ok": True, "action": "submit", **common, **workflow}
+    return {
+        "ok": True,
+        "action": "submit",
+        "archery_version": client.server_version,
+        **common,
+        **workflow,
+    }
 
 
 def main(argv=None):

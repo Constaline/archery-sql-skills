@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict read-only SELECT client for Archery v1.8.0."""
+"""Strict read-only SELECT client for Archery v1.13.0."""
 
 import argparse
 import html
@@ -21,6 +21,7 @@ CONFIG_FILE_ENV = "ARCHERY_CONFIG_FILE"
 DEFAULT_CONFIG = Path.home() / ".config" / "archery-sql-skills" / "config.json"
 CONFIG_SECTIONS = ("query", "submit", "review", "execute")
 MAX_SQL_BYTES = 1024 * 1024
+VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
 
 FORBIDDEN_TOKENS = {
     "ALTER",
@@ -87,6 +88,12 @@ def _compact_html(body):
     return text[:800] or "empty response"
 
 
+def detect_version(body):
+    """Return the Archery release from the page footer, or None when absent."""
+    match = VERSION_PATTERN.search(body)
+    return match.group(1) if match else None
+
+
 def _verified_ssl_context():
     default_paths = ssl.get_default_verify_paths()
     if default_paths.cafile:
@@ -129,6 +136,9 @@ def credentials(config):
 
 
 class ArcheryQueryClient:
+    # Filled in by login() from the authenticated page footer.
+    server_version = None
+
     def __init__(self, base_url, username, password, timeout=30):
         self.base_url = base_url.rstrip("/")
         self.username = username
@@ -136,6 +146,7 @@ class ArcheryQueryClient:
         self.timeout = timeout
         self.cookies = http.cookiejar.CookieJar()
         self.csrf_token = None
+        self.server_version = None
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.cookies),
             urllib.request.HTTPSHandler(context=_verified_ssl_context()),
@@ -205,7 +216,12 @@ class ArcheryQueryClient:
         if result.get("status") != 0:
             raise QueryError("Archery login failed: {}".format(result.get("msg", "unknown error")))
         if not self._cookie("sessionid"):
-            raise QueryError("Archery login succeeded without a session cookie")
+            raise QueryError(
+                "Archery issued no session cookie. Archery v1.9.0 and later return a "
+                "two-factor challenge session instead of a login session when 2FA is "
+                "enabled for the account or enforced site-wide; this skill only supports "
+                "password-only login."
+            )
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
 
         _, final_url, body = self._request("/sqlquery/")
@@ -213,6 +229,7 @@ class ArcheryQueryClient:
             raise QueryError("SQL query page is unavailable after login")
         if 'id="form-sqlquery"' not in body:
             raise QueryError("Authenticated account does not have SQL query page access")
+        self.server_version = detect_version(body)
 
     def instances(self):
         query = urllib.parse.urlencode({"tag_codes[]": "can_read"})
@@ -461,7 +478,12 @@ def run(args):
     remote_instances = client.instances()
 
     if args.command == "inspect":
-        return {"ok": True, "action": "inspect", "instances": remote_instances}
+        return {
+            "ok": True,
+            "action": "inspect",
+            "archery_version": client.server_version,
+            "instances": remote_instances,
+        }
 
     instance = resolve_instance(config, args.instance)
     if not any(

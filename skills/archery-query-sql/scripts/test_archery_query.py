@@ -50,7 +50,11 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
                 200, body, headers={"Set-Cookie": "csrftoken=initial-csrf; Path=/"}
             )
         elif parsed.path == "/sqlquery/" and self._authenticated():
-            self._send(200, b'<form id="form-sqlquery"></form>')
+            self._send(
+                200,
+                b'<form id="form-sqlquery"></form>'
+                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>",
+            )
         elif parsed.path == "/group/user_all_instances/" and self._authenticated():
             body = json.dumps(
                 {
@@ -149,6 +153,35 @@ class ArcheryQueryClientTests(unittest.TestCase):
     def test_discovers_query_instances_and_databases(self):
         self.assertEqual(self.client.instances()[0]["id"], 6)
         self.assertEqual(self.client.databases("test-query-instance"), ["app_db"])
+
+    def test_reports_the_connected_server_version(self):
+        self.assertEqual(self.client.server_version, "1.13.0")
+        self.assertEqual(
+            archery_query.detect_version("<p>&copy; Archery&nbsp;(v1.12.4)</p>"), "1.12.4"
+        )
+        self.assertIsNone(archery_query.detect_version("<p>no footer</p>"))
+
+    def test_login_challenge_without_session_cookie_names_two_factor(self):
+        client = archery_query.ArcheryQueryClient(
+            "http://archery.invalid", "query-user", "query-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="initial-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps({"status": 0, "msg": "ok", "data": "twofa-session-key"}),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_query.QueryError, "two-factor"):
+                client.login()
 
     def test_query_uses_v18_form_protocol(self):
         result = self.client.query("SELECT 1", "test-query-instance", "app_db", 100)

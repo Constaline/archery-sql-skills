@@ -1,6 +1,6 @@
 ---
 name: archery-query-sql
-description: Execute read-only MySQL queries through a configured Archery v1.8.0 service. Use when the user asks to query, select, inspect, count, list, or explain data through Archery. Accept exactly one SELECT or EXPLAIN SELECT statement, enforce result limits, and reject all other SQL types.
+description: Execute read-only MySQL queries through a configured Archery v1.13.0 service. Use when the user asks to query, select, inspect, count, list, or explain data through Archery. Accept exactly one SELECT or EXPLAIN SELECT statement, enforce result limits, and reject all other SQL types.
 ---
 
 # Archery SQL Query

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review pending Archery v1.8.0 SQL workflows without executing them."""
+"""Review pending Archery v1.13.0 SQL workflows without executing them."""
 
 import argparse
 import hashlib
@@ -28,6 +28,90 @@ APPROVED_STATUS = "workflow_review_pass"
 REJECTED_STATUS = "workflow_abort"
 MAX_REMARK_CHARS = 1000
 
+# Archery renamed the pass log entry from 审批通过 to 审核通过 in v1.9.0
+# (WorkflowAction.PASS.label in common/utils/const.py). Accept both labels so one
+# client verifies the audit log on every supported release.
+APPROVAL_LOG_LABELS = ("审核通过", "审批通过")
+REJECTION_LOG_LABEL = "审批不通过"
+
+APPROVAL_SECTION_HEADING = "审批流"
+VERSION_PATTERN = re.compile(r"\(v(\d+\.\d+\.\d+)\)")
+
+# Column labels of the "其他信息" summary table. Resolving cells through the table
+# header keeps one parser working across template revisions: Archery v1.8.0 renders
+# 12 cells with the approval chain inline, v1.13.0 renders 10 cells and moves the
+# approval chain above the table.
+SUMMARY_LABELS = {
+    "发起人": "submitter",
+    "提交人": "submitter",
+    "申请人": "submitter",
+    "目标实例": "instance",
+    "实例": "instance",
+    "数据库": "database",
+    "库": "database",
+    "发起时间": "create_time",
+    "创建时间": "create_time",
+    "可执行时间范围": "execution_window",
+    "执行时间范围": "execution_window",
+    "结束时间": "finish_time",
+    "备份": "backup",
+    "当前状态": "status_display",
+    "状态": "status_display",
+    "组": "group",
+    "资源组": "group",
+    "类型": "syntax_type",
+    "SQL类型": "syntax_type",
+    "审批流": "approval_flow",
+    "当前审批人": "current_approval",
+}
+
+# Fallback for deployments whose summary table has no <thead>, keyed by cell count.
+POSITIONAL_LAYOUTS = {
+    12: (
+        "submitter",
+        "approval_flow",
+        "current_approval",
+        "instance",
+        "database",
+        "create_time",
+        "execution_window",
+        "finish_time",
+        "backup",
+        "status_display",
+        "group",
+        "syntax_type",
+    ),
+    10: (
+        "submitter",
+        "instance",
+        "database",
+        "create_time",
+        "execution_window",
+        "finish_time",
+        "backup",
+        "status_display",
+        "group",
+        "syntax_type",
+    ),
+}
+
+# The target instance and database decide which rows a workflow may touch, so a
+# page that does not expose them must fail closed instead of guessing.
+REQUIRED_SUMMARY_FIELDS = ("instance", "database")
+
+SUMMARY_OUTPUT_FIELDS = (
+    "submitter",
+    "instance",
+    "database",
+    "create_time",
+    "execution_window",
+    "finish_time",
+    "backup",
+    "status_display",
+    "group",
+    "syntax_type",
+)
+
 
 class ReviewError(RuntimeError):
     pass
@@ -49,20 +133,7 @@ class _LoginPageParser(HTMLParser):
 
 
 class _WorkflowDetailParser(HTMLParser):
-    SUMMARY_FIELDS = (
-        "submitter",
-        "approval_flow",
-        "current_approval",
-        "instance",
-        "database",
-        "create_time",
-        "execution_window",
-        "finish_time",
-        "backup",
-        "status_display",
-        "group",
-        "syntax_type",
-    )
+    """Read the workflow detail page without depending on a fixed cell count."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -71,63 +142,121 @@ class _WorkflowDetailParser(HTMLParser):
         self.title_parts = []
         self.status_parts = []
         self.display_parts = []
+        self.headers = []
         self.cells = []
+        self.flow_parts = []
+        self.current_group_parts = []
+        self.current_reviewer_parts = []
         self.can_review = False
         self.is_submitter = False
-        self._in_title = False
+        self._title_seen = False
+        self._in_heading = False
+        self._heading_parts = []
+        self._capture_flow = False
+        self._in_thead = False
+        self._in_header = False
+        self._header_parts = []
         self._in_summary_row = False
         self._in_cell = False
         self._cell_parts = []
         self._in_status = False
         self._in_display = False
+        self._in_current_node = False
+        self._in_current_reviewers = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         element_id = attrs.get("id")
+        classes = (attrs.get("class") or "").split()
+
         if tag == "h4":
-            self._in_title = True
+            # Every section starts with a heading, so this also ends the approval block.
+            self._capture_flow = False
+            self._in_heading = True
+            self._heading_parts = []
+            return
+
         if tag == "input":
             if element_id == "editSqlContent":
                 self.sql = attrs.get("value", "")
-            if attrs.get("name") == "workflow_id" and attrs.get("value"):
+            elif attrs.get("name") == "workflow_id" and attrs.get("value"):
                 self.workflow_id = attrs["value"]
+
         if element_id == "btnPass":
             self.can_review = True
         if element_id == "btnSubmitOtherCluster":
             self.is_submitter = True
-        if tag == "tr" and "success" in attrs.get("class", "").split():
+
+        if tag == "thead":
+            self._in_thead = True
+        elif tag == "th" and self._in_thead:
+            self._in_header = True
+            self._header_parts = []
+        elif tag == "tr" and "success" in classes:
             self._in_summary_row = True
         elif tag == "td" and self._in_summary_row:
             self._in_cell = True
             self._cell_parts = []
+
         if element_id == "workflow_detail_status":
             self._in_status = True
         if element_id == "workflow_detail_disaply":
             self._in_display = True
 
+        if self._capture_flow:
+            if tag == "u" and "text-danger" in classes:
+                self._in_current_node = True
+            elif self._in_current_node and tag == "span" and "text-primary" in classes:
+                self._in_current_reviewers = True
+
     def handle_data(self, data):
-        if self._in_title:
-            self.title_parts.append(data)
+        if self._in_heading:
+            self._heading_parts.append(data)
+        if self._in_header:
+            self._header_parts.append(data)
         if self._in_cell:
             self._cell_parts.append(data)
         if self._in_status:
             self.status_parts.append(data)
         if self._in_display:
             self.display_parts.append(data)
+        if self._capture_flow:
+            self.flow_parts.append(data)
+            if self._in_current_reviewers:
+                self.current_reviewer_parts.append(data)
+            elif self._in_current_node:
+                self.current_group_parts.append(data)
 
     def handle_endtag(self, tag):
-        if tag == "h4":
-            self._in_title = False
+        if tag == "h4" and self._in_heading:
+            self._in_heading = False
+            heading = _clean_text("".join(self._heading_parts))
+            self._heading_parts = []
+            if not self._title_seen:
+                self._title_seen = True
+                self.title_parts.append(heading)
+            elif heading == APPROVAL_SECTION_HEADING:
+                self._capture_flow = True
+        elif tag == "th" and self._in_header:
+            self._in_header = False
+            self.headers.append(_clean_text("".join(self._header_parts)))
+            self._header_parts = []
+        elif tag == "thead":
+            self._in_thead = False
         elif tag == "td" and self._in_cell:
             self.cells.append(_clean_text("".join(self._cell_parts)))
             self._in_cell = False
             self._cell_parts = []
         elif tag == "tr" and self._in_summary_row:
             self._in_summary_row = False
+        elif tag == "span" and self._in_current_reviewers:
+            self._in_current_reviewers = False
         elif tag == "span" and self._in_status:
             self._in_status = False
         elif tag == "b" and self._in_display:
             self._in_display = False
+        elif tag == "u" and self._in_current_node:
+            self._in_current_node = False
 
     def result(self, expected_workflow_id):
         if self.workflow_id is not None and normalize_workflow_id(
@@ -136,17 +265,33 @@ class _WorkflowDetailParser(HTMLParser):
             raise ReviewError("Workflow detail page did not contain the expected workflow ID")
         if self.sql is None:
             raise ReviewError("Workflow detail page did not expose the reviewed SQL")
-        if len(self.cells) < len(self.SUMMARY_FIELDS):
-            raise ReviewError("Workflow detail page did not contain the expected summary fields")
-        result = dict(zip(self.SUMMARY_FIELDS, self.cells[: len(self.SUMMARY_FIELDS)]))
+        status = _clean_text("".join(self.status_parts))
+        if not status:
+            raise ReviewError("Workflow detail page did not expose the workflow status")
+        summary = _summary_fields(self.headers, self.cells)
+        missing = [
+            name for name in REQUIRED_SUMMARY_FIELDS if not summary.get(name)
+        ]
+        if missing:
+            raise ReviewError(
+                "Workflow detail page did not contain the expected summary fields: "
+                "{}".format(", ".join(missing))
+            )
+        result = {name: summary.get(name, "") for name in SUMMARY_OUTPUT_FIELDS}
         result.update(
             {
                 "workflow_id": int(expected_workflow_id),
                 "title": _clean_text("".join(self.title_parts)),
                 "sql": self.sql,
-                "status": _clean_text("".join(self.status_parts)),
+                "status": status,
                 "status_display": _clean_text("".join(self.display_parts))
                 or result["status_display"],
+                "approval_flow": summary.get("approval_flow")
+                or _clean_text("".join(self.flow_parts)),
+                "current_approval": summary.get("current_approval")
+                or _current_approval("".join(self.current_group_parts)),
+                "current_reviewers": _clean_text("".join(self.current_reviewer_parts))
+                or None,
                 "can_review": self.can_review,
                 "is_submitter": self.is_submitter,
             }
@@ -154,6 +299,30 @@ class _WorkflowDetailParser(HTMLParser):
         if result["current_approval"] in ("", "None"):
             result["current_approval"] = None
         return result
+
+
+def _summary_fields(headers, cells):
+    """Resolve summary cells through the table header, falling back to cell count."""
+    layout = POSITIONAL_LAYOUTS.get(len(cells), ())
+    fields = dict(zip(layout, cells))
+    if headers and len(headers) == len(cells):
+        mapped = {}
+        for label, value in zip(headers, cells):
+            key = SUMMARY_LABELS.get(_clean_text(label))
+            if key and key not in mapped:
+                mapped[key] = value
+        if all(mapped.get(name) for name in REQUIRED_SUMMARY_FIELDS):
+            fields = mapped
+    return fields
+
+
+def _current_approval(group_text):
+    """Return the group name of the current approval node.
+
+    v1.13.0 renders the chain as ``<u class="text-danger">group(<span>reviewers</span>)</u>``,
+    so the group name is the text before the opening parenthesis.
+    """
+    return _clean_text(group_text).split("(")[0].strip()
 
 
 def _clean_text(value):
@@ -166,6 +335,12 @@ def _compact_html(body):
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", html.unescape(text)).strip()
     return text[:800] or "empty response"
+
+
+def detect_version(body):
+    """Return the Archery release from the page footer, or None when absent."""
+    match = VERSION_PATTERN.search(body)
+    return match.group(1) if match else None
 
 
 def _verified_ssl_context():
@@ -287,6 +462,9 @@ def workflow_fingerprint(detail):
 
 
 class ArcheryReviewClient:
+    # Filled in by login() from the authenticated page footer.
+    server_version = None
+
     def __init__(self, base_url, username, password, timeout=30):
         self.base_url = base_url.rstrip("/")
         self.username = username
@@ -294,6 +472,7 @@ class ArcheryReviewClient:
         self.timeout = timeout
         self.cookies = http.cookiejar.CookieJar()
         self.csrf_token = None
+        self.server_version = None
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.cookies),
             urllib.request.HTTPSHandler(context=_verified_ssl_context()),
@@ -373,13 +552,19 @@ class ArcheryReviewClient:
                 "Archery login failed: {}".format(result.get("msg", "unknown error"))
             )
         if not self._cookie("sessionid"):
-            raise ReviewError("Archery login succeeded without a session cookie")
+            raise ReviewError(
+                "Archery issued no session cookie. Archery v1.9.0 and later return a "
+                "two-factor challenge session instead of a login session when 2FA is "
+                "enabled for the account or enforced site-wide; this skill only supports "
+                "password-only login."
+            )
         self.csrf_token = self._cookie("csrftoken") or self.csrf_token
         _, final_url, body = self._request("/workflow/")
         if urllib.parse.urlparse(final_url).path not in ("/workflow", "/workflow/"):
             raise ReviewError("Archery review page is unavailable after login")
         if 'id="audit-list"' not in body:
             raise ReviewError("Authenticated account does not have the review page available")
+        self.server_version = detect_version(body)
 
     def pending(self, limit, offset, search=""):
         _, _, body = self._request(
@@ -514,9 +699,17 @@ class ArcheryReviewClient:
 
     @staticmethod
     def _verify_log(detail, operation, remark):
+        """Verify the newest audit log entry, accepting every label an Archery release writes."""
         latest = ArcheryReviewClient._latest_log(detail)
-        if not latest or latest.get("operation_type_desc") != operation:
-            raise ReviewError("Archery did not record the expected review operation")
+        expected = (operation,) if isinstance(operation, str) else tuple(operation)
+        if not latest or latest.get("operation_type_desc") not in expected:
+            raise ReviewError(
+                "Archery did not record the expected review operation; expected log "
+                "labels {} and received {!r}".format(
+                    " or ".join(expected),
+                    (latest or {}).get("operation_type_desc"),
+                )
+            )
         if remark not in str(latest.get("operation_info", "")):
             raise ReviewError("Archery review log does not contain the confirmed remark")
         return latest
@@ -533,7 +726,7 @@ class ArcheryReviewClient:
         if urllib.parse.urlparse(final_url).path.rstrip("/") != expected_path:
             raise ReviewError("Archery approval failed: {}".format(_compact_html(body)))
         after = self.inspect_workflow(workflow_id)
-        latest = self._verify_log(after, "审批通过", remark)
+        latest = self._verify_log(after, APPROVAL_LOG_LABELS, remark)
         if after["status"] == APPROVED_STATUS:
             progress = "final_approved"
         elif after["status"] == PENDING_STATUS:
@@ -570,7 +763,7 @@ class ArcheryReviewClient:
         if urllib.parse.urlparse(final_url).path.rstrip("/") != expected_path:
             raise ReviewError("Archery rejection failed: {}".format(_compact_html(body)))
         after = self.inspect_workflow(workflow_id)
-        latest = self._verify_log(after, "审批不通过", remark)
+        latest = self._verify_log(after, REJECTION_LOG_LABEL, remark)
         if after["status"] != REJECTED_STATUS:
             raise ReviewError(
                 "Archery recorded rejection but returned unexpected status: {}".format(
@@ -627,12 +820,18 @@ def run(args):
         return {
             "ok": True,
             "action": "list",
+            "archery_version": client.server_version,
             "limit": limit,
             "offset": offset,
             **client.pending(limit=limit, offset=offset, search=args.search),
         }
     if args.command == "show":
-        return {"ok": True, "action": "show", **client.inspect_workflow(args.workflow_id)}
+        return {
+            "ok": True,
+            "action": "show",
+            "archery_version": client.server_version,
+            **client.inspect_workflow(args.workflow_id),
+        }
     if args.command == "approve":
         return client.approve(args.workflow_id, args.remark, args.confirmed_fingerprint)
     return client.reject(args.workflow_id, args.remark, args.confirmed_fingerprint)

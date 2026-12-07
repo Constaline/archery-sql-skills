@@ -15,6 +15,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archery_execute
 
 
+SUMMARY_HEADERS = (
+    "发起人",
+    "目标实例",
+    "数据库",
+    "发起时间",
+    "可执行时间范围",
+    "结束时间",
+    "备份",
+    "当前状态",
+    "组",
+    "类型",
+)
+
+
 class FakeArcheryHandler(BaseHTTPRequestHandler):
     actions = []
     workflow = {}
@@ -28,6 +42,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             "submitter": "Submitter Zhang",
             "approval_flow": "研发->DBA",
             "current_approval": None,
+            "current_reviewers": None,
             "instance": "test-write-instance",
             "database": "app_db",
             "create_time": "2026-09-02 10:00",
@@ -53,7 +68,7 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             ],
             "logs": [
                 {
-                    "operation_type_desc": "审批通过",
+                    "operation_type_desc": "审核通过",
                     "operation_info": "审批备注：测试通过",
                     "operator_display": "Reviewer Li",
                     "operation_time": "2026-09-02 10:05:00",
@@ -87,7 +102,28 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
         return self.headers.get("X-CSRFToken") == expected
 
     @classmethod
+    def _approval_flow_html(cls):
+        item = cls.workflow
+        if item["current_approval"] in (None, "", "None"):
+            return (
+                '<span class="text-success">研发</span> <span class="badge">-></span> '
+                '<span class="text-success">DBA</span>'
+            )
+        return (
+            '<span class="text-success">研发</span>\n'
+            '    <u class="text-danger">\n'
+            "        {group}(\n"
+            '            <span class="text-primary">{reviewers}</span>\n'
+            "        )\n"
+            "    </u>"
+        ).format(
+            group=html.escape(item["current_approval"]),
+            reviewers=html.escape(item["current_reviewers"] or ""),
+        )
+
+    @classmethod
     def _detail_html(cls):
+        """Render the Archery v1.13.0 detail page shape (10 summary cells)."""
         item = cls.workflow
         execute_button = (
             '<input id="btnExecuteOnly" type="button" value="立即执行">'
@@ -101,8 +137,6 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
         )
         values = [
             item["submitter"],
-            item["approval_flow"],
-            item["current_approval"] or "None",
             item["instance"],
             item["database"],
             item["create_time"],
@@ -113,20 +147,27 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
             item["group"],
             item["syntax_type"],
         ]
+        headers = "".join("<th>{}</th>".format(html.escape(label)) for label in SUMMARY_HEADERS)
         cells = "".join("<td>{}</td>".format(html.escape(str(value))) for value in values)
         return (
-            '<h4><a>{title}</a></h4>'
-            '{submitter_button}'
+            '<div class="form-inline"><h4><a>{title}</a></h4>{submitter_button}</div>'
+            "<hr>"
+            "<h4>审批流</h4>"
+            "<h5>{approval_flow}"
+            "<h4>其他信息</h4>"
+            "<table><thead><tr>{headers}</tr></thead>"
+            '<tbody><tr class="success">{cells}</tr></tbody></table>'
             '<input id="editSqlContent" value="{sql}">'
-            '<table><tbody><tr class="success">{cells}</tr></tbody></table>'
-            '<span id="workflow_detail_status">{status}</span>'
-            '<b id="workflow_detail_disaply">{status_display}</b>'
+            '<span hidden="hidden" id="workflow_detail_status">{status}</span>'
+            '<B id="workflow_detail_disaply">{status_display}</B>'
             '<form action="/execute/">'
             '<input name="workflow_id" value="{workflow_id}">'
-            '{execute_button}</form>'
+            "{execute_button}</form>"
         ).format(
             title=html.escape(item["title"]),
             submitter_button=submitter_button,
+            approval_flow=cls._approval_flow_html(),
+            headers=headers,
             sql=html.escape(item["sql"], quote=True),
             cells=cells,
             status=item["status"],
@@ -145,7 +186,11 @@ class FakeArcheryHandler(BaseHTTPRequestHandler):
                 headers={"Set-Cookie": "csrftoken=login-csrf; Path=/"},
             )
         elif parsed.path == "/sqlworkflow/" and self._authenticated():
-            self._send(200, b'<table id="sqlaudit-list"></table>')
+            self._send(
+                200,
+                b'<table id="sqlaudit-list"></table>'
+                b"<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>",
+            )
         elif parsed.path == "/detail/{}/".format(item["workflow_id"]) and self._authenticated():
             self._send(200, self._detail_html())
         elif parsed.path == "/sqlworkflow/detail_content/" and self._authenticated():
@@ -497,6 +542,145 @@ class ArcheryExecuteClientTests(unittest.TestCase):
                     max_affected_rows_exclusive=50,
                 )
         self.assertEqual(["/execute/"], calls)
+
+
+class DetailPageContractTests(unittest.TestCase):
+    """Lock the v1.13.0 detail page contract and the v1.8.0 fallback it replaced."""
+
+    LEGACY_CELLS = (
+        "Legacy Zhang",
+        "研发->DBA",
+        "None",
+        "legacy-instance",
+        "legacy_db",
+        "2026-09-02 10:00",
+        "无限制",
+        "None",
+        "是",
+        "审核通过",
+        "engineering",
+        "DML",
+    )
+
+    V113_CELLS = (
+        "Legacy Zhang",
+        "legacy-instance",
+        "legacy_db",
+        "2026-09-02 10:00",
+        "无限制",
+        "None",
+        "是",
+        "审核通过",
+        "engineering",
+        "DML",
+    )
+
+    @staticmethod
+    def parse(body):
+        parser = archery_execute._WorkflowDetailParser()
+        parser.feed(body)
+        return parser.result(42)
+
+    @staticmethod
+    def page(headers, cells, flow_html=None):
+        thead = (
+            "<thead><tr>{}</tr></thead>".format(
+                "".join("<th>{}</th>".format(label) for label in headers)
+            )
+            if headers
+            else ""
+        )
+        flow = (
+            "<h4>审批流</h4><h5>{}<h4>其他信息</h4>".format(flow_html)
+            if flow_html is not None
+            else ""
+        )
+        rows = "".join("<td>{}</td>".format(value) for value in cells)
+        return "".join(
+            [
+                "<h4><a>Legacy title</a></h4>",
+                '<input id="editSqlContent" value="UPDATE t SET a = 1 WHERE id = 1;">',
+                flow,
+                "<table>{}<tbody><tr class=\"success\">{}</tr></tbody></table>".format(
+                    thead, rows
+                ),
+                '<span hidden="hidden" id="workflow_detail_status">'
+                "workflow_review_pass</span>",
+                '<B id="workflow_detail_disaply">审核通过</B>',
+                '<input type="button" id="btnExecuteOnly" value="立即执行">',
+            ]
+        )
+
+    def test_reads_v1130_page_through_header_labels(self):
+        detail = self.parse(self.page(SUMMARY_HEADERS, self.V113_CELLS))
+        self.assertEqual(detail["title"], "Legacy title")
+        self.assertEqual(detail["instance"], "legacy-instance")
+        self.assertEqual(detail["database"], "legacy_db")
+        self.assertEqual(detail["group"], "engineering")
+        self.assertEqual(detail["backup"], "是")
+        self.assertEqual(detail["status"], "workflow_review_pass")
+        self.assertTrue(detail["can_execute"])
+
+    def test_reads_legacy_v180_page_without_a_header_row(self):
+        detail = self.parse(self.page((), self.LEGACY_CELLS))
+        self.assertEqual(detail["instance"], "legacy-instance")
+        self.assertEqual(detail["database"], "legacy_db")
+        self.assertEqual(detail["approval_flow"], "研发->DBA")
+        self.assertTrue(detail["can_execute"])
+
+    def test_page_without_database_fails_closed(self):
+        body = (
+            "<h4>Partial title</h4>"
+            '<input id="editSqlContent" value="UPDATE t SET a = 1 WHERE id = 1;">'
+            '<table><tbody><tr class="success"><td>only one</td></tr></tbody></table>'
+            '<span id="workflow_detail_status">workflow_review_pass</span>'
+        )
+        with self.assertRaisesRegex(archery_execute.ExecuteError, "summary fields"):
+            self.parse(body)
+
+    def test_page_without_a_status_marker_fails_closed(self):
+        body = (
+            "<h4>Partial title</h4>"
+            '<input id="editSqlContent" value="UPDATE t SET a = 1 WHERE id = 1;">'
+            "<table><thead><tr>{}</tr></thead><tbody><tr class=\"success\">{}</tr>"
+            "</tbody></table>".format(
+                "".join("<th>{}</th>".format(label) for label in SUMMARY_HEADERS),
+                "".join("<td>{}</td>".format(value) for value in self.V113_CELLS),
+            )
+        )
+        with self.assertRaisesRegex(archery_execute.ExecuteError, "workflow status"):
+            self.parse(body)
+
+    def test_detects_server_version_from_footer(self):
+        self.assertEqual(
+            archery_execute.detect_version(
+                "<p><strong>&copy; Archery</strong>&nbsp;(v1.13.0)</p>"
+            ),
+            "1.13.0",
+        )
+        self.assertIsNone(archery_execute.detect_version("<p>no footer</p>"))
+
+    def test_login_challenge_without_session_cookie_names_two_factor(self):
+        client = archery_execute.ArcheryExecuteClient(
+            "http://archery.invalid", "executor", "execute-password"
+        )
+        responses = {
+            "/login/": (
+                200,
+                "http://archery.invalid/login/",
+                '<input name="csrfmiddlewaretoken" value="login-csrf">',
+            ),
+            "/authenticate/": (
+                200,
+                "http://archery.invalid/authenticate/",
+                json.dumps({"status": 0, "msg": "ok", "data": "twofa-session-key"}),
+            ),
+        }
+        with mock.patch.object(
+            client, "_request", side_effect=lambda path, **_kwargs: responses[path]
+        ):
+            with self.assertRaisesRegex(archery_execute.ExecuteError, "two-factor"):
+                client.login()
 
 
 class ConfigurationTests(unittest.TestCase):

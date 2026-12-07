@@ -1,6 +1,6 @@
 ---
 name: archery-execute-sql
-description: Inspect and immediately execute one finally approved UPDATE or INSERT workflow through a configured Archery v1.8.0 service. Use when the user asks to run, execute, release, or上线 an approved SQL workflow through Archery. Require a fresh fingerprint, explicit confirmation, a matching environment-backed token, fewer than 50 affected rows, and deterministic UPDATE ID guards; always reject DELETE.
+description: Inspect and immediately execute one finally approved UPDATE or INSERT workflow through a configured Archery v1.13.0 service. Use when the user asks to run, execute, release, or上线 an approved SQL workflow through Archery. Require a fresh fingerprint, explicit confirmation, a matching environment-backed token, fewer than 50 affected rows, and deterministic UPDATE ID guards; always reject DELETE.
 ---
 
 # Archery SQL Execution
@@ -33,6 +33,8 @@ Always inspect exactly one workflow immediately before execution:
 ```bash
 python3 scripts/archery_execute.py show --workflow-id 16408
 ```
+
+The detail summary is read through the "其他信息" table header, not a fixed cell count, so both the Archery v1.8.0 layout (12 cells, approval chain inline) and the v1.13.0 layout (10 cells, approval chain in its own block above the table) resolve to the same fields. The target database is required: a page that does not expose it fails closed rather than matching review rows against an unknown database.
 
 Report the workflow ID, title, submitter, instance, database, resource group, backup choice,
 execution window, exact SQL, every review row, warnings, errors, total affected rows, policy
